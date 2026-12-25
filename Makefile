@@ -12,7 +12,7 @@ PKG_MAINTAINER:=ywgf88
 PKG_LICENSE:=Apache-2.0
 
 LUCI_TITLE:=Passwall2 / sing-box 分流监控
-LUCI_DESCRIPTION:=只读展示 Passwall2/sing-box 活跃连接走向、出口节点、按设备流量与节点延迟；仅读取运行状态，不修改配置。
+LUCI_DESCRIPTION:=只读展示 Passwall2/sing-box 活跃连接走向、出口节点、按设备流量与实时速率、节点延迟；仅读取运行状态，不修改配置。
 LUCI_DEPENDS:=+luci-base
 
 include $(TOPDIR)/luci.mk

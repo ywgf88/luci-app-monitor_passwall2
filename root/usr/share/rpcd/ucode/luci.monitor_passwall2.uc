@@ -5,7 +5,9 @@
  * Passwall2 / sing-box split-traffic monitor.
  * Read-only snapshot pulled from the local sing-box Clash API (127.0.0.1:9090).
  * Reports each active connection's path (direct vs proxy), exit node, per-LAN-device
- * aggregates, and proxy group / node latency. No settings are changed.
+ * aggregates (name / IP / MAC), proxy group / node latency. The backend is stateless:
+ * all live rates (kernel-wide and per-device) are derived client-side from consecutive
+ * snapshots. No settings are changed.
  */
 
 import { access, popen, readfile } from 'fs';
@@ -27,6 +29,15 @@ function api_get(path) {
 	try {
 		return json(raw);
 	} catch (e) {
+		/* Streaming endpoints (e.g. /traffic) may emit several NDJSON frames; take the first. */
+		let lines = split(raw, '\n');
+		for (let ln in lines) {
+			if (!length(ln))
+				continue;
+			try {
+				return json(ln);
+			} catch (e2) {}
+		}
 		return null;
 	}
 }
@@ -44,6 +55,20 @@ function load_leases() {
 	return map;
 }
 
+function load_arp() {
+	let map = {};
+	if (!access('/proc/net/arp', 'r'))
+		return map;
+	let lines = split(readfile('/proc/net/arp'), '\n');
+	for (let line in lines) {
+		let f = split(line, /[ \t]+/);
+		if (length(f) >= 4 && f[0] && f[3] && f[0] != 'IP' &&
+			f[3] != '00:00:00:00:00:00' && f[3] != 'ff:ff:ff:ff:ff:ff')
+			map[f[0]] = f[3];
+	}
+	return map;
+}
+
 function is_direct(chains) {
 	if (!chains || length(chains) == 0)
 		return true;
@@ -57,16 +82,18 @@ function last_chain(chains) {
 	return chains[length(chains) - 1];
 }
 
-function build_connections(data) {
+function build_connections(data, arp) {
 	let out = [];
 	let conns = (data && data.connections) || [];
 	for (let c in conns) {
 		let m = c.metadata || {};
 		let chains = c.chains || [];
 		let direct = is_direct(chains);
+		let src = m.sourceIP || '';
 		out[length(out)] = {
 			id: c.id || '',
-			src: m.sourceIP || '',
+			src: src,
+			mac: arp[src] || '',
 			host: m.host || m.destinationIP || '',
 			dst: m.destinationIP || '',
 			port: m.destinationPort || '',
@@ -81,7 +108,7 @@ function build_connections(data) {
 	return out;
 }
 
-function aggregate(conns, leases) {
+function aggregate(conns, leases, arp) {
 	let summary = {
 		total: length(conns),
 		proxy: 0,
@@ -98,6 +125,7 @@ function aggregate(conns, leases) {
 			devmap[key] = {
 				ip: key,
 				name: leases[key] || '',
+				mac: arp[key] || '',
 				proxy_conn: 0,
 				direct_conn: 0,
 				proxy_dl: 0,
@@ -151,26 +179,34 @@ function build_nodes(proxies) {
 const methods = {
 	get_status: {
 		call: function() {
-			let leases = load_leases();
-			let conn_data = api_get('/connections');
-			let proxies_data = api_get('/proxies');
-			if (!conn_data)
-				return { schema: 1, api_ok: false };
+			try {
+				let now = time();
+				let leases = load_leases();
+				let arp = load_arp();
 
-			let conns = build_connections(conn_data);
-			let agg = aggregate(conns, leases);
-			let nodes = proxies_data ? build_nodes(proxies_data.proxies) : { groups: [], nodes: [] };
+				let conn_data = api_get('/connections');
+				let proxies_data = api_get('/proxies');
+				if (!conn_data)
+					return { schema: 1, api_ok: false, now: now };
 
-			return {
-				schema: 1,
-				api_ok: true,
-				controller: API_HOST + ':' + API_PORT,
-				connections: conns,
-				summary: agg.summary,
-				devices: agg.devices,
-				groups: nodes.groups,
-				nodes: nodes.nodes
-			};
+				let conns = build_connections(conn_data, arp);
+				let agg = aggregate(conns, leases, arp);
+				let nodes = proxies_data ? build_nodes(proxies_data.proxies) : { groups: [], nodes: [] };
+
+				return {
+					schema: 1,
+					api_ok: true,
+					controller: API_HOST + ':' + API_PORT,
+					now: now,
+					connections: conns,
+					summary: agg.summary,
+					devices: agg.devices,
+					groups: nodes.groups,
+					nodes: nodes.nodes
+				};
+			} catch (e) {
+				return { schema: 1, api_ok: false, error: e + '' };
+			}
 		}
 	}
 };
